@@ -16,6 +16,19 @@ import (
 	"github.com/sandertv/gophertunnel/minecraft/protocol/packet"
 )
 
+// blockEntityPosition extracts absolute coordinates from a decoded block entity.
+// NBT coordinates are normally int32, but malformed or version-skewed data
+// must not panic the entire world capture.
+func blockEntityPosition(data map[string]any) (cube.Pos, bool) {
+	x, xOK := data["x"].(int32)
+	y, yOK := data["y"].(int32)
+	z, zOK := data["z"].(int32)
+	if !xOK || !yOK || !zOK {
+		return cube.Pos{}, false
+	}
+	return cube.Pos{int(x), int(y), int(z)}, true
+}
+
 func (w *worldsHandler) handleLevelChunk(pk *packet.LevelChunk, timeReceived time.Time) (err error) {
 	if len(pk.RawPayload) == 0 {
 		w.log.Info(locale.Loc("empty_chunk", nil))
@@ -57,14 +70,12 @@ func (w *worldsHandler) handleLevelChunk(pk *packet.LevelChunk, timeReceived tim
 	}
 
 	for _, blockNBT := range blockNBTs {
-		if _, ok := blockNBT["x"]; !ok {
+		pos, ok := blockEntityPosition(blockNBT)
+		if !ok {
 			w.log.Warnf("%s %#+v", locale.Loc("worlds_invalid_block_data", nil), blockNBT)
 			continue
 		}
-		x := int(blockNBT["x"].(int32))
-		y := int(blockNBT["y"].(int32))
-		z := int(blockNBT["z"].(int32))
-		ch.BlockEntities[cube.Pos{x, y, z}] = blockNBT
+		ch.BlockEntities[pos] = blockNBT
 	}
 
 	pos := world.ChunkPos(pk.Position)
@@ -192,11 +203,12 @@ func (w *worldsHandler) processSubChunk(pk *packet.SubChunk) error {
 					if err := dec.Decode(&blockNBT); err != nil {
 						return err
 					}
-					ch.BlockEntities[cube.Pos{
-						int(blockNBT["x"].(int32)),
-						int(blockNBT["y"].(int32)),
-						int(blockNBT["z"].(int32)),
-					}] = blockNBT
+					blockPos, valid := blockEntityPosition(blockNBT)
+					if !valid {
+						w.log.Warnf("%s %#+v", locale.Loc("worlds_invalid_block_data", nil), blockNBT)
+						continue
+					}
+					ch.BlockEntities[blockPos] = blockNBT
 				}
 			}
 		}
