@@ -60,6 +60,9 @@ type World struct {
 
 	stateLock sync.Mutex
 	memState  *memoryState
+	// Block actor packets can arrive before the corresponding chunk packet.
+	// Keep them until StoreChunk supplies the chunk they belong to.
+	pendingBlockEntities map[world.ChunkPos]map[cube.Pos]map[string]any
 	provider  *mcdb.DB
 	onceOpen  sync.Once
 	opened    bool
@@ -134,6 +137,7 @@ func New(ctx context.Context, dimensionDefinitions map[int]protocol.DimensionDef
 		StoredChunks:         make(map[world.ChunkPos]struct{}),
 		dimensionDefinitions: dimensionDefinitions,
 		memState:             newWorldState(),
+		pendingBlockEntities: make(map[world.ChunkPos]map[cube.Pos]map[string]any),
 		players:              make(map[uuid.UUID]*player),
 		mapRefs:              make(map[world.ChunkPos]*chunkMaps),
 		seenMaps:             make(map[int64]struct{}),
@@ -173,7 +177,8 @@ func (w *World) storeMemToProvider() error {
 	}
 
 	for pos, ch := range w.memState.chunks {
-		// dont put empty chunks in the world db, keep them in memory
+		// Empty terrain chunks still need to be stored when they contain
+		// block entities (for example command blocks and signs).
 		empty := true
 		for _, sc := range ch.Sub() {
 			if !sc.Empty() {
@@ -181,7 +186,7 @@ func (w *World) storeMemToProvider() error {
 				break
 			}
 		}
-		if empty {
+		if empty && len(ch.BlockEntities) == 0 {
 			continue
 		}
 
@@ -199,6 +204,7 @@ func (w *World) storeMemToProvider() error {
 		})
 		if err != nil {
 			w.log.Error("StoreColumn", err)
+			return fmt.Errorf("storing chunk %v: %w", pos, err)
 		}
 		delete(w.memState.chunks, pos)
 	}
@@ -237,6 +243,8 @@ func (w *World) StoreChunk(pos world.ChunkPos, ch *Chunk) (err error) {
 }
 
 func (w *World) storeChunkLocked(pos world.ChunkPos, ch *Chunk) (err error) {
+	w.applyPendingBlockEntitiesLocked(pos, ch)
+
 	var empty = true
 	for _, sub := range ch.Sub() {
 		if !sub.Empty() {
@@ -244,10 +252,10 @@ func (w *World) storeChunkLocked(pos world.ChunkPos, ch *Chunk) (err error) {
 			break
 		}
 	}
-	if !empty {
+	if !empty || len(ch.BlockEntities) > 0 {
 		w.StoredChunks[pos] = struct{}{}
 		w.onChunkUpdate(pos, ch.Chunk)
-		// only start saving once a non empty chunk is received
+		// Start saving for block-entity-only chunks too.
 		w.onceOpen.Do(func() {
 			go func() {
 				t := time.NewTicker(10 * time.Second)
@@ -312,7 +320,7 @@ func (w *World) QueueBlockUpdate(pos protocol.BlockPos, ridTo uint32, layer uint
 	w.blockUpdates[cp] = append(w.blockUpdates[cp], blockUpdate{rid: ridTo, pos: pos, layer: layer})
 }
 
-func (w *World) SetBlockNBT(pos cube.Pos, nbt map[string]any, merge bool) error {
+func (w *World) SetBlockNBT(pos cube.Pos, data map[string]any, merge bool) error {
 	w.stateLock.Lock()
 	defer w.stateLock.Unlock()
 	chunkPos, _ := cubePosInChunk(pos)
@@ -322,16 +330,54 @@ func (w *World) SetBlockNBT(pos cube.Pos, nbt map[string]any, merge bool) error 
 		return err
 	}
 	if !ok {
+		pending := w.pendingBlockEntities[chunkPos]
+		if pending == nil {
+			pending = make(map[cube.Pos]map[string]any)
+			w.pendingBlockEntities[chunkPos] = pending
+		}
+		if merge {
+			if pending[pos] == nil {
+				pending[pos] = make(map[string]any)
+			}
+			maps.Copy(pending[pos], data)
+		} else {
+			pending[pos] = maps.Clone(data)
+		}
 		return nil
 	}
 
+	if ch.BlockEntities == nil {
+		ch.BlockEntities = make(map[cube.Pos]map[string]any)
+	}
 	if merge {
-		maps.Copy(ch.BlockEntities[pos], nbt)
+		if ch.BlockEntities[pos] == nil {
+			ch.BlockEntities[pos] = make(map[string]any)
+		}
+		maps.Copy(ch.BlockEntities[pos], data)
 	} else {
-		ch.BlockEntities[pos] = nbt
+		ch.BlockEntities[pos] = maps.Clone(data)
 	}
 
 	return w.storeChunkLocked(chunkPos, ch)
+}
+
+// applyPendingBlockEntitiesLocked merges actor data received before its chunk
+// into the chunk as soon as that chunk is available. stateLock must be held.
+func (w *World) applyPendingBlockEntitiesLocked(pos world.ChunkPos, ch *Chunk) {
+	pending := w.pendingBlockEntities[pos]
+	if len(pending) == 0 {
+		return
+	}
+	if ch.BlockEntities == nil {
+		ch.BlockEntities = make(map[cube.Pos]map[string]any)
+	}
+	for blockPos, data := range pending {
+		if ch.BlockEntities[blockPos] == nil {
+			ch.BlockEntities[blockPos] = make(map[string]any)
+		}
+		maps.Copy(ch.BlockEntities[blockPos], data)
+	}
+	delete(w.pendingBlockEntities, pos)
 }
 
 func (w *World) StoreEntity(id entity.RuntimeID, es *entity.Entity) {
@@ -795,6 +841,13 @@ func (w *World) finalizeProvider(
 	})
 
 	w.applyBlockUpdates()
+	if pendingChunks := len(w.pendingBlockEntities); pendingChunks > 0 {
+		pendingEntities := 0
+		for _, entities := range w.pendingBlockEntities {
+			pendingEntities += len(entities)
+		}
+		return fmt.Errorf("cannot finish saving: %d block entities in %d chunks arrived without their chunk data", pendingEntities, pendingChunks)
+	}
 	err := w.storeMemToProvider()
 	if err != nil {
 		return err
