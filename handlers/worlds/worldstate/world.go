@@ -243,6 +243,31 @@ func (w *World) StoreChunk(pos world.ChunkPos, ch *Chunk) (err error) {
 }
 
 func (w *World) storeChunkLocked(pos world.ChunkPos, ch *Chunk) (err error) {
+	// A later LevelChunk packet can replace a chunk that was already stored
+	// from an earlier packet. Such packets do not always repeat all block
+	// actor NBT (command blocks are a notable example), so retain existing
+	// block entities that are absent from the incoming chunk. Incoming NBT
+	// wins when both chunks contain the same position.
+	previous, hadPrevious := w.memState.chunks[pos]
+	if !hadPrevious && w.provider != nil {
+		if _, wasStored := w.StoredChunks[pos]; wasStored {
+			previous, hadPrevious, err = w.loadChunkLocked(pos)
+			if err != nil {
+				return fmt.Errorf("loading previous chunk %v before update: %w", pos, err)
+			}
+		}
+	}
+	if hadPrevious && previous != nil && previous != ch && len(previous.BlockEntities) > 0 {
+		if ch.BlockEntities == nil {
+			ch.BlockEntities = make(map[cube.Pos]map[string]any)
+		}
+		for blockPos, data := range previous.BlockEntities {
+			if _, exists := ch.BlockEntities[blockPos]; !exists {
+				ch.BlockEntities[blockPos] = maps.Clone(data)
+			}
+		}
+	}
+
 	w.applyPendingBlockEntitiesLocked(pos, ch)
 
 	var empty = true
