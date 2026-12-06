@@ -208,6 +208,10 @@ func (w *worldsHandler) processSubChunk(pk *packet.SubChunk) error {
 						w.log.Warnf("%s %#+v", locale.Loc("worlds_invalid_block_data", nil), blockNBT)
 						continue
 					}
+					if id, _ := blockNBT["id"].(string); id == "CommandBlock" {
+						command, _ := blockNBT["Command"].(string)
+						w.log.Infof("Decoded command block NBT from SubChunkPacket at %v: Command=%q", blockPos, command)
+					}
 					ch.BlockEntities[blockPos] = blockNBT
 				}
 			}
