@@ -198,7 +198,9 @@ func (w *worldsHandler) packetHandlerIngame(_pk packet.Packet, toServer bool, ti
 		p := pk.Position
 		pos := cube.Pos{int(p.X()), int(p.Y()), int(p.Z())}
 		w.currentWorld(func(world *worldstate.World) {
-			world.SetBlockNBT(pos, pk.NBTData, false)
+			if err := world.SetBlockNBT(pos, pk.NBTData, false); err != nil {
+				w.log.WithError(err).WithField("position", pos).Error("storing BlockActorData")
+			}
 		})
 
 	case *packet.ClientBoundMapItemData:
