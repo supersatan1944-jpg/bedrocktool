@@ -833,8 +833,9 @@ func (w *World) finalizeProvider(
 ) error {
 	w.stateLock.Lock()
 	defer w.stateLock.Unlock()
-	w.cancelCtx(errFinished)
-
+	// Check for block actor packets whose chunk never arrived before marking
+	// the world finished. Keeping the context alive on this error lets the
+	// caller retry finalization if the missing chunk is supplied later.
 	messages.SendEvent(&messages.EventProcessingWorldUpdate{
 		WorldName: w.Name,
 		State:     "Storing Chunks",
@@ -843,11 +844,19 @@ func (w *World) finalizeProvider(
 	w.applyBlockUpdates()
 	if pendingChunks := len(w.pendingBlockEntities); pendingChunks > 0 {
 		pendingEntities := 0
-		for _, entities := range w.pendingBlockEntities {
+		var details strings.Builder
+		for chunkPos, entities := range w.pendingBlockEntities {
 			pendingEntities += len(entities)
+			for blockPos, data := range entities {
+				if details.Len() < 2048 {
+					id, _ := data["id"].(string)
+					fmt.Fprintf(&details, " [chunk %v, block %v, id=%q]", chunkPos, blockPos, id)
+				}
+			}
 		}
-		return fmt.Errorf("cannot finish saving: %d block entities in %d chunks arrived without their chunk data", pendingEntities, pendingChunks)
+		return fmt.Errorf("cannot finish saving: %d block entities in %d chunks arrived without their chunk data:%s", pendingEntities, pendingChunks, details.String())
 	}
+	w.cancelCtx(errFinished)
 	err := w.storeMemToProvider()
 	if err != nil {
 		return err
