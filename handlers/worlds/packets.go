@@ -197,9 +197,14 @@ func (w *worldsHandler) packetHandlerIngame(_pk packet.Packet, toServer bool, ti
 	case *packet.BlockActorData:
 		p := pk.Position
 		pos := cube.Pos{int(p.X()), int(p.Y()), int(p.Z())}
+		id, _ := pk.NBTData["id"].(string)
+		command, _ := pk.NBTData["Command"].(string)
+		w.log.Infof("Received BlockActorData: id=%q pos=%v command=%q nbtKeys=%d", id, pos, command, len(pk.NBTData))
 		w.currentWorld(func(world *worldstate.World) {
 			if err := world.SetBlockNBT(pos, pk.NBTData, false); err != nil {
 				w.log.WithError(err).WithField("position", pos).Error("storing BlockActorData")
+			} else {
+				w.log.Infof("Stored BlockActorData: id=%q pos=%v", id, pos)
 			}
 		})
 
