@@ -208,10 +208,9 @@ func (w *worldsHandler) processSubChunk(pk *packet.SubChunk) error {
 						w.log.Warnf("%s %#+v", locale.Loc("worlds_invalid_block_data", nil), blockNBT)
 						continue
 					}
-					if id, _ := blockNBT["id"].(string); id == "CommandBlock" {
-						command, _ := blockNBT["Command"].(string)
-						w.log.Infof("Decoded command block NBT from SubChunkPacket at %v: Command=%q", blockPos, command)
-					}
+					id, _ := blockNBT["id"].(string)
+					command, _ := blockNBT["Command"].(string)
+					w.log.Infof("Decoded SubChunk block entity: id=%q pos=%v command=%q", id, blockPos, command)
 					ch.BlockEntities[blockPos] = blockNBT
 				}
 			}
@@ -219,7 +218,12 @@ func (w *worldsHandler) processSubChunk(pk *packet.SubChunk) error {
 	}
 
 	for pos, ch := range chunks {
-		w.worldState.StoreChunk(pos, ch)
+		count := len(ch.BlockEntities)
+		if err := w.worldState.StoreChunk(pos, ch); err != nil {
+			w.log.WithError(err).WithField("chunk", pos).Error("storing chunk after SubChunk")
+		} else {
+			w.log.Infof("Stored chunk after SubChunk: chunk=%v blockEntities=%d", pos, count)
+		}
 	}
 	if w.scripting != nil {
 		for pos := range chunks {
